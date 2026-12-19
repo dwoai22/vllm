@@ -70,6 +70,11 @@ def use_sequence_parallel(vllm_config: VllmConfig) -> bool:
 
 
 class ErgoDecoderLayer(nn.Module):
+    attention_cls = ErgoAttention
+    moe_cls = ErgoMoE
+    residual_norm = staticmethod(residual_norm)
+    allreduce_residual_norm = staticmethod(allreduce_residual_norm)
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -85,7 +90,7 @@ class ErgoDecoderLayer(nn.Module):
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
         self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
-        self.attention = ErgoAttention(
+        self.attention = self.attention_cls(
             config,
             layer_id,
             vllm_config.cache_config,
@@ -106,7 +111,7 @@ class ErgoDecoderLayer(nn.Module):
                 prefix=f"{prefix}.feed_forward",
             )
         elif vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
-            self.feed_forward = ErgoMoE(
+            self.feed_forward = self.moe_cls(
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
@@ -119,7 +124,7 @@ class ErgoDecoderLayer(nn.Module):
         self.post_ffn_residual = ErgoResidual(hidden_size)
         # Reduces a TP-partial branch at the boundary.
         self.reduce_boundary = partial(
-            allreduce_residual_norm, workspace=allreduce_workspace
+            self.allreduce_residual_norm, workspace=allreduce_workspace
         )
         # Replicated hybrid MoE steps take their MXFP8 input from it.
         ffn = self.feed_forward
@@ -152,7 +157,7 @@ class ErgoDecoderLayer(nn.Module):
         )
         ffn_input_mxfp8 = None
         if sequence_parallel:
-            residual, ffn_input = residual_norm(attention_output, *args)
+            residual, ffn_input = self.residual_norm(attention_output, *args)
         else:
             residual, ffn_input, ffn_input_mxfp8 = self.reduce_attention_boundary(
                 attention_output, *args
@@ -182,7 +187,7 @@ class ErgoDecoderLayer(nn.Module):
             self.post_ffn_norm.variance_epsilon,
         )
         if not partial_outputs:
-            return residual_norm(
+            return self.residual_norm(
                 ffn_output, *args, shared=shared, shared_scale=shared_scale
             )
         residual, next_input, _ = self.reduce_boundary(
@@ -192,6 +197,8 @@ class ErgoDecoderLayer(nn.Module):
 
 
 class ErgoModel(nn.Module, EagleModelMixin):
+    decoder_layer_cls = ErgoDecoderLayer
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -231,7 +238,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.embed_tokens",
         )
         self.layers = nn.ModuleList(
-            ErgoDecoderLayer(
+            self.decoder_layer_cls(
                 vllm_config,
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
@@ -307,6 +314,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
 
 
 class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+    model_cls = ErgoModel
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
@@ -328,7 +337,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
-        self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+        self.model = self.model_cls(vllm_config=vllm_config, prefix=f"{prefix}model")
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
